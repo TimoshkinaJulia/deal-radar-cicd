@@ -2,36 +2,129 @@ name: Deal Radar CI/CD
 
 on:
   push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '0 3 * * *'
 
 permissions:
   contents: read
 
-env:
-  JAVA_VERSION: '25'
-
 jobs:
   build:
-    name: Build application
+    uses: ./.github/workflows/gradle.yml
+    with:
+      task: distZip
+
+  lint:
+    uses: ./.github/workflows/gradle.yml
+    with:
+      task: checkstyleMain checkstyleTest spotlessCheck
+
+  tests:
+    if: github.ref != 'refs/heads/master'
+    uses: ./.github/workflows/gradle.yml
+    with:
+      task: test printCoverage
+
+  sast:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: java-kotlin
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@v4
+
+  secret-detection:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Java
-        uses: actions/setup-java@v5
+      - uses: actions/checkout@v6
         with:
-          distribution: temurin
-          java-version: ${{ env.JAVA_VERSION }}
-          cache: gradle
+          fetch-depth: 0
 
-      - name: Build application
-        run: ./gradlew --no-daemon distZip
+      - name: Gitleaks
+        run: |
+          docker run --rm \
+            -v "$PWD:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:v8.30.1 \
+            git /repo --redact
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+  deploy:
+    needs: [build, lint, tests, sast, secret-detection]
+
+    if: |
+      !cancelled() &&
+      needs.build.result == 'success' &&
+      needs.lint.result == 'success' &&
+      needs.sast.result == 'success' &&
+      needs.secret-detection.result == 'success' &&
+      (needs.tests.result == 'success' || needs.tests.result == 'skipped') &&
+      github.event_name != 'pull_request' &&
+      (github.ref_name == 'master' || github.ref_name == 'dev' ||
+      startsWith(github.ref, 'refs/tags/v'))
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        environment: [dev, test, prod]
+
+    environment: ${{ matrix.environment }}
+
+    steps:
+      - uses: actions/download-artifact@v4
         with:
           name: deal-radar-build
-          path: build/distributions/*.zip
+
+      - name: Deploy simulation
+        env:
+          DEPLOY_ENV: ${{ matrix.environment }}
+        run: |
+          echo "Deploying to $DEPLOY_ENV"
+          echo "Version: $GITHUB_SHA"
+          ls -la
+          echo "Deployment simulation completed"
+
+  release:
+    needs: [deploy]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: deal-radar-build
+          path: dist
+
+      - name: Generate release notes
+        run: git log --pretty=format:"- %s (%h)" > release-notes.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/*.zip \
+            --verify-tag \
+            --notes-file release-notes.md
