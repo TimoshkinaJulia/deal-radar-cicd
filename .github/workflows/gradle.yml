@@ -1,0 +1,41 @@
+name: Reusable Gradle workflow
+
+on:
+  workflow_call:
+    inputs:
+      task:
+        required: true
+        type: string
+
+jobs:
+  gradle:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: gradle
+
+      - name: Run Gradle
+        env:
+          GRADLE_TASK: ${{ inputs.task }}
+        run: ./gradlew --no-daemon $GRADLE_TASK
+
+      - name: Upload build
+        if: inputs.task == 'distZip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: deal-radar-build
+          path: build/distributions/*.zip
+
+      - name: Upload reports
+        if: always() && inputs.task != 'distZip'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-${{ github.job }}-${{ strategy.job-index || 0 }}-${{ contains(inputs.task, 'test') && 'tests' || 'lint' }}
+          path: build/reports/
+          if-no-files-found: warn
